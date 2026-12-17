@@ -77,6 +77,15 @@ type Catalog struct {
 	tableMap         map[string]*TableSpec
 	funcMap          map[string]*FunctionSpec
 	tvfMap           map[string]*TVFSpec
+	// tvfHandles owns the C++ table-valued functions the current
+	// SimpleCatalog (and its sub-catalogs) reference. AddTableValuedFunction
+	// does not transfer ownership: the catalog stores a raw pointer, and the
+	// object is deleted by the finalizer on the *FixedOutputSchemaTVF
+	// wrapper. The catalog's own keep-alive only reaches the embedded
+	// *TableValuedFunction, which carries no finalizer, so the wrapper has to
+	// stay reachable here or the next GC cycle frees a function the analyzer
+	// still resolves calls against.
+	tvfHandles []*googlesql.FixedOutputSchemaTVF
 	// infoSchemaRegistered tracks (project, dataset) pairs that have
 	// already had their INFORMATION_SCHEMA views auto-registered, so
 	// subsequent table additions in the same dataset don't re-add
@@ -2114,6 +2123,8 @@ func (c *Catalog) resetCatalog(tables []*TableSpec, functions []*FunctionSpec, t
 	// pressure that pins thousands of catalogs in the wasm heap until
 	// it exhausts and `wasm_alloc` starts returning OOB.
 	c.subCatalogs = map[*googlesql.SimpleCatalog]map[string]*googlesql.SimpleCatalog{}
+	// The retired catalog was the only thing referencing these.
+	c.tvfHandles = nil
 	for _, spec := range tables {
 		if err := c.addTableSpec(spec); err != nil {
 			return err
@@ -2584,7 +2595,8 @@ func (c *Catalog) addTVFSpecRecursive(cat *googlesql.SimpleCatalog, spec *TVFSpe
 	if tvf == nil {
 		return fmt.Errorf("failed to build TVF %q", spec.TVFName())
 	}
-	return c.addTVFSpecRecursiveImpl(cat, spec, tvf)
+	c.tvfHandles = append(c.tvfHandles, tvf)
+	return c.addTVFSpecRecursiveImpl(cat, spec, tvf.TableValuedFunction)
 }
 
 func (c *Catalog) addTVFSpecRecursiveImpl(cat *googlesql.SimpleCatalog, spec *TVFSpec, tvf *googlesql.TableValuedFunction) error {
@@ -2611,7 +2623,10 @@ func (c *Catalog) addTVFSpecRecursiveImpl(cat *googlesql.SimpleCatalog, spec *TV
 	return nil
 }
 
-func (c *Catalog) tvfHandleForSpec(spec *TVFSpec) (*googlesql.TableValuedFunction, error) {
+// tvfHandleForSpec returns the wrapper that owns the C++ object, not its
+// embedded *TableValuedFunction: the finalizer that deletes the object is
+// attached to the wrapper, so the caller must keep the wrapper reachable.
+func (c *Catalog) tvfHandleForSpec(spec *TVFSpec) (*googlesql.FixedOutputSchemaTVF, error) {
 	storageName := spec.TVFName()
 	argTypes := []*googlesql.FunctionArgumentType{}
 	for _, arg := range spec.Args {
@@ -2648,7 +2663,7 @@ func (c *Catalog) tvfHandleForSpec(spec *TVFSpec) (*googlesql.TableValuedFunctio
 	if err != nil {
 		return nil, fmt.Errorf("failed to build TVF handle: %w", err)
 	}
-	return tvf.TableValuedFunction, nil
+	return tvf, nil
 }
 
 func (c *Catalog) copyTVFSpec(spec *TVFSpec, newNamePath []string) *TVFSpec {
